@@ -75,37 +75,104 @@ export function ensureBuiltinBooksForUser(
     const matchTitles = Array.from(new Set([def.title, ...(def.legacyTitles || [])]));
     const placeholders = matchTitles.map(() => '?').join(', ');
 
-    // Sync cover & renamed title for already-seeded or matching user copies without duplicating or resurrecting deleted books
-    if (def.coverUrl || (def.legacyTitles && def.legacyTitles.length > 0)) {
-      const existingRows = db
-        .prepare(
-          `SELECT id, title, cover_url, source_format, author
-           FROM books
-           WHERE user_id = ? AND title IN (${placeholders})`
-        )
-        .all(userId, ...matchTitles) as Array<{
-        id: string;
-        title: string;
-        cover_url: string;
-        source_format: string;
-        author: string;
-      }>;
+    // Sync metadata & chapters for already-seeded or matching user copies without duplicating or resurrecting deleted books
+    const existingRows = db
+      .prepare(
+        `SELECT id, title, cover_url, source_format, author, total_chapters, current_chapter_idx
+         FROM books
+         WHERE user_id = ? AND title IN (${placeholders})`
+      )
+      .all(userId, ...matchTitles) as Array<{
+      id: string;
+      title: string;
+      cover_url: string;
+      source_format: string;
+      author: string;
+      total_chapters: number;
+      current_chapter_idx: number;
+    }>;
 
-      for (const row of existingRows) {
-        const isBuiltin = row.source_format === 'builtin';
-        const isSameAuthorCopy =
-          row.author === def.author &&
-          (!row.cover_url || row.cover_url.startsWith('/api/builtin-assets/'));
-        if (!isBuiltin && !isSameAuthorCopy) continue;
+    for (const row of existingRows) {
+      const isBuiltin = row.source_format === 'builtin';
+      const isSameAuthorCopy =
+        row.author === def.author &&
+        (!row.cover_url || row.cover_url.startsWith('/api/builtin-assets/'));
+      if (!isBuiltin && !isSameAuthorCopy) continue;
 
-        const nextTitle = matchTitles.includes(row.title) ? def.title : row.title;
-        const nextCover = def.coverUrl ? def.coverUrl : row.cover_url || '';
-        if (row.title !== nextTitle || (row.cover_url || '') !== nextCover) {
-          db.prepare('UPDATE books SET title = ?, cover_url = ? WHERE id = ?').run(
-            nextTitle,
-            nextCover,
-            row.id
+      const nextTitle = matchTitles.includes(row.title) ? def.title : row.title;
+      const nextCover = def.coverUrl ? def.coverUrl : row.cover_url || '';
+      if (row.title !== nextTitle || (row.cover_url || '') !== nextCover) {
+        db.prepare('UPDATE books SET title = ?, cover_url = ?, updated_at = ? WHERE id = ?').run(
+          nextTitle,
+          nextCover,
+          nowIso(),
+          row.id
+        );
+      }
+
+      // Sync chapter contents in place for built-in books so updates reach existing users without breaking notes/memories
+      if (isBuiltin) {
+        const existingChapters = db
+          .prepare('SELECT id, idx, title, content FROM chapters WHERE book_id = ? ORDER BY idx ASC')
+          .all(row.id) as Array<{
+          id: string;
+          idx: number;
+          title: string;
+          content: string;
+        }>;
+
+        const chaptersChanged =
+          existingChapters.length > 0 &&
+          (existingChapters.length !== def.chapters.length ||
+            row.total_chapters !== def.chapters.length ||
+            def.chapters.some((ch, idx) => {
+              const cur = existingChapters[idx];
+              return !cur || cur.idx !== idx || cur.title !== ch.title || cur.content !== ch.content;
+            }));
+
+        if (chaptersChanged) {
+          const byIdx = new Map(existingChapters.map((ch) => [ch.idx, ch]));
+          const updChap = db.prepare(
+            'UPDATE chapters SET title = ?, content = ?, char_count = ? WHERE id = ?'
           );
+          const insChap = db.prepare(
+            'INSERT INTO chapters (id, book_id, idx, title, content, char_count) VALUES (?, ?, ?, ?, ?, ?)'
+          );
+          const now = nowIso();
+          const trimmedTail = existingChapters.some((ch) => ch.idx >= def.chapters.length);
+          const nextCurrentIdx =
+            trimmedTail && (row.current_chapter_idx || 0) >= def.chapters.length
+              ? Math.max(0, def.chapters.length - 1)
+              : row.current_chapter_idx || 0;
+
+          db.exec('BEGIN');
+          try {
+            def.chapters.forEach((ch, idx) => {
+              const cur = byIdx.get(idx);
+              if (cur) {
+                if (cur.title !== ch.title || cur.content !== ch.content) {
+                  updChap.run(ch.title, ch.content, ch.content.length, cur.id);
+                }
+              } else {
+                insChap.run(crypto.randomUUID(), row.id, idx, ch.title, ch.content, ch.content.length);
+              }
+            });
+
+            if (trimmedTail) {
+              db.prepare('DELETE FROM chapters WHERE book_id = ? AND idx >= ?').run(
+                row.id,
+                def.chapters.length
+              );
+            }
+
+            db.prepare(
+              'UPDATE books SET total_chapters = ?, current_chapter_idx = ?, updated_at = ? WHERE id = ?'
+            ).run(def.chapters.length, nextCurrentIdx, now, row.id);
+            db.exec('COMMIT');
+          } catch (err) {
+            db.exec('ROLLBACK');
+            throw err;
+          }
         }
       }
     }

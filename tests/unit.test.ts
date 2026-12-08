@@ -717,4 +717,100 @@ describe('纯函数单元测试 (Unit Tests)', () => {
     assert.equal(otherDevice.anchor?.page, undefined);
     assert.equal(otherDevice.source, 'server');
   });
+
+  it('内置书更新正文与新增章节时，老用户副本原地同步且保留笔记、不复活已删书籍', async () => {
+    const builtinMod = await import('../server/builtinBooks.ts');
+    const userId = 'unit-builtin-sync-user';
+    const now = dbMod.nowIso();
+    dbMod.db
+      .prepare(
+        `INSERT INTO users (id, username, display_name, password_hash, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(userId, 'builtin_sync_u', '测试读者', 'hash', now);
+
+    const v1 = [
+      {
+        slug: 'unit-mohei-v1',
+        title: '六重人格的胡言乱语',
+        author: '张德华',
+        coverUrl: '/api/builtin-assets/v1.webp',
+        category: '原创小说',
+        learningStyle: 'fiction',
+        aiStrictness: 'balanced',
+        aiReplyMode: 'selective',
+        learningGoal: '',
+        chapters: [
+          { title: '一、旧标题', content: '第一章旧正文。' },
+          { title: '二、不变章', content: '第二章正文。' },
+        ],
+      },
+    ];
+
+    assert.equal(builtinMod.ensureBuiltinBooksForUser(userId, v1), 1);
+    const bookRow = dbMod.db
+      .prepare('SELECT id, title, cover_url, total_chapters FROM books WHERE user_id = ?')
+      .get(userId) as { id: string; title: string; cover_url: string; total_chapters: number };
+    assert.equal(bookRow.title, '六重人格的胡言乱语');
+    assert.equal(bookRow.total_chapters, 2);
+
+    const ch0Before = dbMod.db
+      .prepare('SELECT id, title, content FROM chapters WHERE book_id = ? AND idx = 0')
+      .get(bookRow.id) as { id: string; title: string; content: string };
+
+    // 用户在第 0 章留下一条笔记
+    dbMod.db
+      .prepare(
+        `INSERT INTO notes (id, book_id, chapter_idx, quote, paragraph_idx, thought, created_at, updated_at)
+         VALUES (?, ?, 0, ?, 0, ?, ?, ?)`
+      )
+      .run('note-keep-1', bookRow.id, '旧正文', '很好的开头', now, now);
+
+    // 模拟小说更名 + 修订第 1 章 + 新增第 3 章 + 更换封面
+    const v2 = [
+      {
+        ...v1[0],
+        title: '摸黑',
+        legacyTitles: ['六重人格的胡言乱语'],
+        coverUrl: '/api/builtin-assets/v2.webp',
+        chapters: [
+          { title: '一、白纸上的灰斑', content: '第一章新版正文内容。' },
+          { title: '二、不变章', content: '第二章正文。' },
+          { title: '三、醒着，还是醉着', content: '第三章新增正文。' },
+        ],
+      },
+    ];
+
+    assert.equal(builtinMod.ensureBuiltinBooksForUser(userId, v2), 0, '不应重复入架新书');
+
+    const bookAfter = dbMod.db
+      .prepare('SELECT id, title, cover_url, total_chapters FROM books WHERE id = ?')
+      .get(bookRow.id) as { id: string; title: string; cover_url: string; total_chapters: number };
+    assert.equal(bookAfter.title, '摸黑');
+    assert.equal(bookAfter.cover_url, '/api/builtin-assets/v2.webp');
+    assert.equal(bookAfter.total_chapters, 3);
+
+    const chsAfter = dbMod.db
+      .prepare('SELECT id, idx, title, content, char_count FROM chapters WHERE book_id = ? ORDER BY idx ASC')
+      .all(bookRow.id) as Array<{ id: string; idx: number; title: string; content: string; char_count: number }>;
+    assert.equal(chsAfter.length, 3);
+    assert.equal(chsAfter[0].id, ch0Before.id, '已有章节应原地更新，保留原 chapter id');
+    assert.equal(chsAfter[0].title, '一、白纸上的灰斑');
+    assert.equal(chsAfter[0].content, '第一章新版正文内容。');
+    assert.equal(chsAfter[0].char_count, '第一章新版正文内容。'.length);
+    assert.equal(chsAfter[2].title, '三、醒着，还是醉着');
+
+    const noteAfter = dbMod.db
+      .prepare('SELECT thought FROM notes WHERE id = ?')
+      .get('note-keep-1') as { thought: string } | undefined;
+    assert.equal(noteAfter?.thought, '很好的开头', '已有划线与笔记不得被破坏');
+
+    // 用户主动删除书籍后，再次同步绝不复活
+    dbMod.db.prepare('DELETE FROM books WHERE id = ?').run(bookRow.id);
+    assert.equal(builtinMod.ensureBuiltinBooksForUser(userId, v2), 0);
+    const countAfterDelete = dbMod.db
+      .prepare('SELECT COUNT(*) AS c FROM books WHERE user_id = ?')
+      .get(userId) as { c: number };
+    assert.equal(countAfterDelete.c, 0, '已删除的内置书不得复活');
+  });
 });
