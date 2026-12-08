@@ -1,0 +1,15 @@
+{$SITE_DOMAIN:localhost} {
+    # AI SSE streaming endpoints: disable compression & proxy buffering for instant token-by-token streaming
+    @sse path *-stream
+    handle @sse {
+        reverse_proxy app:3001 {
+            flush_interval -1
+        }
+    }
+
+    # Normal APIs, HTML, and static assets: zstd/gzip compression with default buffering
+    handle {
+        encode zstd gzip
+        reverse_proxy app:3001
+    }
+}

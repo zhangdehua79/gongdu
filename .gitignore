@@ -1,0 +1,15 @@
+node_modules/
+dist/
+data/
+.env
+.env.local
+.env.deploy
+测试内容/
+server/builtinBooks/*.json
+server/builtinBooks/assets/*
+!server/builtinBooks/README.md
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+Thumbs.db
